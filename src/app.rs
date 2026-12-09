@@ -3,24 +3,28 @@ use iced::theme::Palette;
 use iced::time;
 use iced::widget::text_editor;
 use iced::widget::{
-    Space, button, column, container, pick_list, progress_bar, row, scrollable, text,
+    Space, button, canvas, column, container, mouse_area, pick_list, progress_bar, row, scrollable, text,
     text_editor as editor, text_input,
 };
-use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme, window};
+use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme, mouse, window};
+
+use crate::rhizome_graph::{RhizomeGraph, RhizomeNode, RhizomeScene, RhizomeTag};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::fmt::{Display, Formatter};
 use std::time::{Duration, Instant};
 
-use crate::models::{Category, Session};
+use crate::models::{Category, NewSessionInput, Session, Tag};
 use crate::repository::{Repository, SqliteRepository};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
+pub(crate) enum Page {
     Timer,
     Overview,
     History,
     Calendar,
     Settings,
+    RhizomeGraph,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +35,7 @@ enum TimerStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThemePreference {
+pub(crate) enum ThemePreference {
     System,
     Light,
     Dark,
@@ -72,7 +76,7 @@ impl Display for ThemePreference {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CategoryChoice {
+pub(crate) struct CategoryChoice {
     id: i64,
     name: String,
 }
@@ -84,7 +88,7 @@ impl Display for CategoryChoice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SessionCountChoice {
+pub(crate) enum SessionCountChoice {
     Overall,
     Category(i64, String),
 }
@@ -99,7 +103,7 @@ impl Display for SessionCountChoice {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActivityView {
+pub(crate) enum ActivityView {
     Hours,
     Days,
 }
@@ -112,6 +116,8 @@ struct TimerSession {
     accumulated_before_run: i64,
     running_since: Option<Instant>,
     status: TimerStatus,
+    /// The ids of the tags that mark the session of this timer.
+    tag_ids: Vec<i64>,
 }
 
 impl Default for TimerSession {
@@ -123,6 +129,7 @@ impl Default for TimerSession {
             accumulated_before_run: 0,
             running_since: None,
             status: TimerStatus::Stopped,
+            tag_ids: Vec::new(),
         }
     }
 }
@@ -166,8 +173,11 @@ struct XpCelebration {
 }
 
 #[derive(Debug, Clone)]
-enum Message {
+pub(crate) enum Message {
     ChangePage(Page),
+    RhizomeEntered,
+    RhizomeExited,
+    RhizomeAnimTick,
     Tick,
     AnimationTick,
     CategoryPicked(CategoryChoice),
@@ -179,10 +189,9 @@ enum Message {
     NewCategoryChanged(String),
     AddCategory,
     SessionNameChanged(String),
-    NotesEdited(text_editor::Action),
+		NotesEdited(text_editor::Action),
     HistoryNotesEdited(i64, text_editor::Action),
-    StartPressed,
-    PausePressed,
+    ToggleTimerPressed,
     StopPressed,
     RequestDeleteCategory(i64),
     ConfirmDeleteCategory(i64),
@@ -199,20 +208,37 @@ enum Message {
     PickExportPath,
     PickImportPath,
     PickNotesExportPath,
+    ToggleNewSessionInput,
+    CancelAddSession,
+    NewSessionCategoryPicked(CategoryChoice),
+    NewSessionNameChanged(String),
+    NewSessionDateChanged(String),
+    NewSessionStartTimeChanged(String),
+    NewSessionDurationChanged(String),
+    NewSessionNotesEdited(text_editor::Action),
+    AddSession,
+    ToggleNewTagInput,
+    CancelNewTag,
+    NewTagChanged(String),
+    CreateTag,
+    DeleteTag(i64),
+    ToggleTimerTag(i64),
+    ToggleNewSessionTag(i64),
+    ToggleCategoryTags(i64),
 }
 
 #[derive(Clone, Copy)]
-struct AppColors {
-    primary: Color,
-    on_primary: Color,
-    secondary: Color,
-    tertiary: Color,
-    error: Color,
-    surface: Color,
-    on_surface: Color,
-    surface_variant: Color,
-    outline: Color,
-    hover: Color,
+pub(crate) struct AppColors {
+    pub primary: Color,
+    pub on_primary: Color,
+    pub secondary: Color,
+    pub tertiary: Color,
+    pub error: Color,
+    pub surface: Color,
+    pub on_surface: Color,
+    pub surface_variant: Color,
+    pub outline: Color,
+    pub hover: Color,
 }
 
 const DARK_COLORS: AppColors = AppColors {
@@ -249,7 +275,7 @@ const fn color_hex(rgb: u32) -> Color {
 }
 
 pub struct SkillTrackApp {
-    repo: SqliteRepository,
+    repo: Arc<SqliteRepository>,
     page: Page,
     categories: Vec<Category>,
     sessions: Vec<Session>,
@@ -263,6 +289,8 @@ pub struct SkillTrackApp {
     new_category_name: String,
     show_new_category_input: bool,
     confirm_delete_category_id: Option<i64>,
+    rhizome_hovered: bool,
+    rhizome_name_anim: f32,
     timer: TimerSession,
     xp_celebration: Option<XpCelebration>,
     notes_content: text_editor::Content,
@@ -272,7 +300,18 @@ pub struct SkillTrackApp {
     export_path: String,
     notes_export_path: String,
     import_path: String,
+    show_new_session_input: bool,
+    new_session: NewSessionInput,
+    new_session_notes: text_editor::Content,
     status_message: Option<String>,
+    /// All tags of the database, sorted by name.
+    tags: Vec<Tag>,
+    /// The tag ids of every session, keyed by the session id.
+    session_tag_ids: HashMap<i64, Vec<i64>>,
+    /// The categories that show their tag stats on the Stats page.
+    expanded_tag_categories: HashSet<i64>,
+    new_tag_name: String,
+    show_new_tag_input: bool,
 }
 
 impl SkillTrackApp {
@@ -280,7 +319,7 @@ impl SkillTrackApp {
     const BADGE_SPACING: f32 = 16.0;
     const CELEBRATION_DURATION_MS: u128 = 1400;
 
-    fn new(repo: SqliteRepository) -> (Self, Task<Message>) {
+    fn new(repo: Arc<SqliteRepository>) -> (Self, Task<Message>) {
         let mut app = Self {
             repo,
             page: Page::Timer,
@@ -296,6 +335,8 @@ impl SkillTrackApp {
             new_category_name: String::new(),
             show_new_category_input: false,
             confirm_delete_category_id: None,
+            rhizome_hovered: false,
+            rhizome_name_anim: 0.0,
             timer: TimerSession::default(),
             xp_celebration: None,
             notes_content: text_editor::Content::new(),
@@ -305,7 +346,15 @@ impl SkillTrackApp {
             export_path: String::new(),
             notes_export_path: String::new(),
             import_path: String::new(),
+            show_new_session_input: false,
+            new_session: NewSessionInput::default(),
+            new_session_notes: text_editor::Content::new(),
             status_message: None,
+            tags: Vec::new(),
+            session_tag_ids: HashMap::new(),
+            expanded_tag_categories: HashSet::new(),
+            new_tag_name: String::new(),
+            show_new_tag_input: false,
         };
 
         app.load_theme();
@@ -316,18 +365,19 @@ impl SkillTrackApp {
         (app, Task::none())
     }
 
-    pub fn run(repo: SqliteRepository) -> iced::Result {
+    pub fn run(repo: Arc<SqliteRepository>) -> iced::Result {
         let icon = window::icon::from_file_data(include_bytes!("icon.png"), None).ok();
         let window_settings = window::Settings {
             icon,
             ..window::Settings::default()
         };
 
-        iced::application("rhizometrack", Self::update, Self::view)
+        iced::application(move || Self::new(repo.clone()), Self::update, Self::view)
+            .title("rhizometrack")
             .window(window_settings)
             .theme(Self::theme)
             .subscription(Self::subscription)
-            .run_with(|| Self::new(repo))
+            .run()
     }
 
     fn load_theme(&mut self) {
@@ -377,6 +427,12 @@ impl SkillTrackApp {
             .all_sessions()
             .map_err(|e| format!("loading sessions failed: {e}"))?;
 
+        if let Some(category_id) = self.new_session.category_id
+            && !self.categories.iter().any(|cat| cat.id == category_id)
+        {
+            self.new_session.category_id = None;
+        }
+
         let totals = self
             .repo
             .category_totals()
@@ -391,6 +447,21 @@ impl SkillTrackApp {
         {
             self.selected_category_id = None;
         }
+
+        self.tags = self
+            .repo
+            .all_tags()
+            .map_err(|e| format!("loading tags failed: {e}"))?;
+
+        let mut session_tag_ids: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (session_id, tag_id) in self
+            .repo
+            .all_session_tags()
+            .map_err(|e| format!("loading session tags failed: {e}"))?
+        {
+            session_tag_ids.entry(session_id).or_default().push(tag_id);
+        }
+        self.session_tag_ids = session_tag_ids;
 
         Ok(())
     }
@@ -522,6 +593,120 @@ impl SkillTrackApp {
         Some((target_seconds - current_seconds).max(0))
     }
 
+    fn open_new_session_form(&mut self) {
+        if self.show_new_session_input {
+            return;
+        }
+        self.new_session = NewSessionInput {
+            category_id: self.selected_category_id,
+            date: Some(Local::now().date_naive()),
+            ..NewSessionInput::default()
+        };
+        self.new_session_notes = text_editor::Content::new();
+        self.show_new_session_input = true;
+    }
+
+    fn close_new_session_form(&mut self) {
+        self.show_new_session_input = false;
+        self.new_session = NewSessionInput::default();
+        self.new_session_notes = text_editor::Content::new();
+    }
+
+    /// The total seconds of every tag inside one category, sorted by the
+    /// largest time first.
+    fn tag_seconds_for_category(&self, category_id: i64) -> Vec<(String, i64)> {
+        let mut seconds_by_tag: HashMap<i64, i64> = HashMap::new();
+        for session in &self.sessions {
+            if session.category_id != category_id {
+                continue;
+            }
+            if let Some(tag_ids) = self.session_tag_ids.get(&session.id) {
+                for tag_id in tag_ids {
+                    *seconds_by_tag.entry(*tag_id).or_default() +=
+                        session.duration_seconds;
+                }
+            }
+        }
+
+        let mut result: Vec<(String, i64)> = seconds_by_tag
+            .iter()
+            .filter_map(|(tag_id, seconds)| {
+                self.tags
+                    .iter()
+                    .find(|tag| tag.id == *tag_id)
+                    .map(|tag| (tag.name.clone(), *seconds))
+            })
+            .collect();
+        result.sort_by(|a, b| b.1.cmp(&a.1));
+        result
+    }
+
+    /// Flips one tag id in a list.
+    fn toggle_tag_id(tag_ids: &mut Vec<i64>, tag_id: i64) {
+        match tag_ids.iter().position(|id| *id == tag_id) {
+            Some(position) => {
+                tag_ids.remove(position);
+            }
+            None => tag_ids.push(tag_id),
+        }
+    }
+
+    fn create_tag(&mut self) {
+        let name = self.new_tag_name.trim().to_string();
+        if name.is_empty() {
+            self.set_info("Type a name for the new tag.");
+            return;
+        }
+
+        match self.repo.create_tag(&name) {
+            Ok(_) => {
+                self.new_tag_name.clear();
+                self.show_new_tag_input = false;
+                match self.refresh_data() {
+                    Ok(()) => self.set_info("Tag created."),
+                    Err(err) => self.set_error("Tag created but refresh failed", &err),
+                }
+            }
+            Err(err) => self.set_error("Failed to create tag", &err),
+        }
+    }
+
+    fn add_manual_session(&mut self) {
+        let Some(category_id) = self.new_session.category_id else {
+            self.set_info("Select a category for the new session.");
+            return;
+        };
+        let Some((started_at, ended_at, duration_seconds)) = self.new_session.compute_times() else {
+            self.set_info("Check the date, start time, and duration. Use HH:MM and MM:SS or H:MM:SS.");
+            return;
+        };
+
+        let notes = self.new_session_notes.text().trim_end_matches('\n').to_string();
+        let session_name = self.new_session.session_name.trim().to_string();
+
+        match self.repo.insert_session_record(
+            category_id,
+            session_name.as_str(),
+            started_at.as_str(),
+            ended_at.as_str(),
+            duration_seconds,
+            notes.as_str(),
+        ) {
+            Ok(session_id) => {
+                let tag_ids = self.new_session.tag_ids.clone();
+                if let Err(err) = self.repo.set_session_tags(session_id, &tag_ids) {
+                    self.set_error("Failed to save session tags", &err);
+                }
+                self.close_new_session_form();
+                match self.refresh_data() {
+                    Ok(()) => self.set_info("Session added."),
+                    Err(err) => self.set_error("Session added but refresh failed", &err),
+                }
+            }
+            Err(err) => self.set_error("Failed to add session", &err),
+        }
+    }
+
     fn category_name(&self, id: i64) -> String {
         self.categories
             .iter()
@@ -634,9 +819,16 @@ impl SkillTrackApp {
         self.clear_status();
     }
 
-    fn pause_timer(&mut self) {
+ fn pause_timer(&mut self) {
         if self.timer.status == TimerStatus::Running {
             self.timer.pause();
+        }
+    }
+
+    fn toggle_timer(&mut self) {
+        match self.timer.status {
+            TimerStatus::Running => self.pause_timer(),
+            TimerStatus::Stopped | TimerStatus::Paused => self.start_timer(),
         }
     }
 
@@ -666,6 +858,11 @@ impl SkillTrackApp {
                 return;
             }
 
+            let tag_ids = self.timer.tag_ids.clone();
+            if let Err(err) = self.repo.set_session_tags(session_id, &tag_ids) {
+                self.set_error("Failed to save session tags", &err);
+            }
+
             if let Some(category_id) = self.timer.category_id {
                 let total_seconds = self.current_seconds_for_category(category_id);
                 let earned_xp = crate::xp::seconds_to_xp(duration);
@@ -690,7 +887,26 @@ impl SkillTrackApp {
             Message::ChangePage(next) => {
                 self.page = next;
                 self.confirm_delete_category_id = None;
+                if next != Page::Timer && self.show_new_session_input {
+                    self.close_new_session_form();
+                }
                 self.clear_status();
+            }
+            Message::RhizomeEntered => {
+                self.rhizome_hovered = true;
+            }
+            Message::RhizomeExited => {
+                self.rhizome_hovered = false;
+            }
+            Message::RhizomeAnimTick => {
+                // Move the hover animation towards its target quickly.
+                let target = if self.rhizome_hovered { 1.0 } else { 0.0 };
+                let step = 0.25;
+                self.rhizome_name_anim = if self.rhizome_name_anim < target {
+                    (self.rhizome_name_anim + step).min(target)
+                } else {
+                    (self.rhizome_name_anim - step).max(target)
+                };
             }
             Message::Tick => {
                 self.flush_history_note_saves();
@@ -740,7 +956,7 @@ impl SkillTrackApp {
                 }
             }
             Message::SessionNameChanged(value) => self.timer.session_name = value,
-            Message::NotesEdited(action) => {
+   Message::NotesEdited(action) => {
                 self.notes_content.perform(action);
             }
             Message::HistoryNotesEdited(session_id, action) => {
@@ -749,8 +965,7 @@ impl SkillTrackApp {
                     self.dirty_history_notes.insert(session_id);
                 }
             }
-            Message::StartPressed => self.start_timer(),
-            Message::PausePressed => self.pause_timer(),
+            Message::ToggleTimerPressed => self.toggle_timer(),
             Message::StopPressed => self.stop_timer(),
             Message::RequestDeleteCategory(category_id) => {
                 self.confirm_delete_category_id = Some(category_id);
@@ -877,6 +1092,49 @@ impl SkillTrackApp {
                     }
                 }
             }
+            Message::ToggleNewSessionInput => self.open_new_session_form(),
+            Message::CancelAddSession => self.close_new_session_form(),
+            Message::NewSessionCategoryPicked(choice) => {
+                self.new_session.category_id = Some(choice.id);
+            }
+            Message::NewSessionNameChanged(value) => self.new_session.session_name = value,
+            Message::NewSessionDateChanged(value) => {
+                self.new_session.date = NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").ok();
+            }
+            Message::NewSessionStartTimeChanged(value) => self.new_session.start_time = value,
+            Message::NewSessionDurationChanged(value) => self.new_session.duration = value,
+            Message::NewSessionNotesEdited(action) => self.new_session_notes.perform(action),
+            Message::AddSession => self.add_manual_session(),
+            Message::ToggleNewTagInput => {
+                self.show_new_tag_input = true;
+            }
+            Message::CancelNewTag => {
+                self.show_new_tag_input = false;
+                self.new_tag_name.clear();
+            }
+            Message::NewTagChanged(value) => self.new_tag_name = value,
+            Message::CreateTag => self.create_tag(),
+            Message::DeleteTag(tag_id) => {
+                if let Err(err) = self.repo.delete_tag(tag_id) {
+                    self.set_error("Failed to delete tag", &err);
+                    return Task::none();
+                }
+                match self.refresh_data() {
+                    Ok(()) => self.set_info("Tag deleted."),
+                    Err(err) => self.set_error("Tag deleted but refresh failed", &err),
+                }
+            }
+            Message::ToggleTimerTag(tag_id) => {
+                Self::toggle_tag_id(&mut self.timer.tag_ids, tag_id);
+            }
+            Message::ToggleNewSessionTag(tag_id) => {
+                Self::toggle_tag_id(&mut self.new_session.tag_ids, tag_id);
+            }
+            Message::ToggleCategoryTags(category_id) => {
+                if !self.expanded_tag_categories.remove(&category_id) {
+                    self.expanded_tag_categories.insert(category_id);
+                }
+            }
             Message::PickNotesExportPath => {
                 let selection = rfd::FileDialog::new()
                     .set_file_name("notes-export.md")
@@ -901,12 +1159,15 @@ impl SkillTrackApp {
         if self.xp_celebration.is_some() {
             subs.push(time::every(Duration::from_millis(33)).map(|_| Message::AnimationTick));
         }
+        if self.rhizome_hovered || self.rhizome_name_anim > 0.0 {
+            subs.push(time::every(Duration::from_millis(16)).map(|_| Message::RhizomeAnimTick));
+        }
         Subscription::batch(subs)
     }
 
     fn theme(&self) -> Theme {
         match self.theme_preference {
-            ThemePreference::System => Theme::default(),
+            ThemePreference::System => Theme::Light,
             ThemePreference::Light => Theme::custom(
                 "rhizometrack Light".to_string(),
                 Palette {
@@ -915,6 +1176,7 @@ impl SkillTrackApp {
                     primary: LIGHT_COLORS.primary,
                     success: LIGHT_COLORS.secondary,
                     danger: LIGHT_COLORS.error,
+                    warning: LIGHT_COLORS.secondary,
                 },
             ),
             ThemePreference::Dark => Theme::custom(
@@ -925,6 +1187,7 @@ impl SkillTrackApp {
                     primary: DARK_COLORS.primary,
                     success: DARK_COLORS.secondary,
                     danger: DARK_COLORS.error,
+                    warning: DARK_COLORS.secondary,
                 },
             ),
         }
@@ -962,6 +1225,7 @@ impl SkillTrackApp {
                 let mut style = iced::widget::button::Style {
                     background: Some(iced::Background::Color(colors.primary)),
                     text_color: colors.on_primary,
+                    snap: false,
                     border: iced::Border {
                         color: colors.outline,
                         width: 1.0,
@@ -989,6 +1253,7 @@ impl SkillTrackApp {
                 let mut style = iced::widget::button::Style {
                     background: Some(iced::Background::Color(colors.error)),
                     text_color: colors.on_primary,
+                    snap: false,
                     border: iced::Border {
                         color: colors.outline,
                         width: 1.0,
@@ -1003,6 +1268,43 @@ impl SkillTrackApp {
             });
         }
         btn
+    }
+
+    /// A row of small pill buttons, one for every tag of the database.
+    /// A pressed chip marks the tag as selected.
+    fn tag_chip_row<'a>(
+        &'a self,
+        selected: &[i64],
+        message_for: fn(i64) -> Message,
+    ) -> iced::widget::Row<'a, Message> {
+        let mut chips = row![].spacing(6).align_y(Alignment::Center);
+        for tag in &self.tags {
+            let active = selected.contains(&tag.id);
+            let mut chip =
+                button(tag.name.as_str()).on_press(message_for(tag.id)).padding([3, 10]);
+            if let Some(colors) = self.active_colors() {
+                chip = chip.style(move |_, _| {
+                    let (background, text_color) = if active {
+                        (colors.primary, colors.on_primary)
+                    } else {
+                        (colors.surface, colors.on_surface)
+                    };
+                    iced::widget::button::Style {
+                        background: Some(iced::Background::Color(background)),
+                        text_color,
+                        snap: false,
+                        border: iced::Border {
+                            color: colors.outline,
+                            width: 1.0,
+                            radius: 14.0.into(),
+                        },
+                        shadow: iced::Shadow::default(),
+                    }
+                });
+            }
+            chips = chips.push(chip);
+        }
+        chips
     }
 
     fn toggle_button<'a>(
@@ -1022,6 +1324,7 @@ impl SkillTrackApp {
                 let mut style = iced::widget::button::Style {
                     background: Some(iced::Background::Color(background)),
                     text_color,
+                    snap: false,
                     border: iced::Border {
                         color: colors.outline,
                         width: 1.0,
@@ -1062,6 +1365,7 @@ impl SkillTrackApp {
             Page::History => self.view_history_page(),
             Page::Calendar => self.view_calendar_page(),
             Page::Settings => self.view_settings_page(),
+            Page::RhizomeGraph => self.view_rhizome_graph_page(),
         };
 
         content = content.push(body);
@@ -1105,11 +1409,135 @@ impl SkillTrackApp {
             row![]
         };
 
-        let timer_label = text(Self::format_hms(self.timer.elapsed_seconds())).size(52);
-        let start_label = if self.timer.status == TimerStatus::Paused {
-            "Resume"
+        let tags_row = row![
+            text("Tags").size(15),
+            self.tag_chip_row(&self.timer.tag_ids, Message::ToggleTimerTag),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let tag_tools: Element<'_, Message> = if self.show_new_tag_input {
+            let mut manage = row![
+                text_input("New tag", &self.new_tag_name)
+                    .on_input(Message::NewTagChanged)
+                    .padding(8)
+                    .width(Length::Fixed(180.0)),
+                self.normal_button("Create", Message::CreateTag),
+                self.normal_button("Cancel", Message::CancelNewTag),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            for tag in &self.tags {
+                let label = text(format!("× {}", tag.name));
+                let mut delete = button(label)
+                    .on_press(Message::DeleteTag(tag.id))
+                    .padding(5);
+                if let Some(colors) = self.active_colors() {
+                    delete = delete.style(move |_, _| iced::widget::button::Style {
+                        background: Some(iced::Background::Color(colors.surface_variant)),
+                        text_color: colors.error,
+                        snap: false,
+                        border: iced::Border {
+                            color: colors.outline,
+                            width: 1.0,
+                            radius: 8.0.into(),
+                        },
+                        shadow: iced::Shadow::default(),
+                    });
+                }
+                manage = manage.push(delete);
+            }
+            manage.into()
         } else {
-            "Start"
+            row![].into()
+        };
+
+        let manual_session_panel: Element<'_, Message> = if self.show_new_session_input {
+            let category_choices = self.category_choices();
+            let selected_category = self
+                .categories
+                .iter()
+                .find(|cat| Some(cat.id) == self.new_session.category_id)
+                .map(|cat| CategoryChoice {
+                    id: cat.id,
+                    name: cat.name.clone(),
+                });
+            let date_text = self
+                .new_session
+                .date
+                .map(|date| date.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+
+            let notes_editor = editor(&self.new_session_notes)
+                .placeholder("Session notes (optional)")
+                .on_action(Message::NewSessionNotesEdited)
+                .height(Length::Fixed(110.0))
+                .padding(8);
+
+            let panel = column![
+                text("Add a finished session").size(20),
+                row![
+                    pick_list(
+                        category_choices,
+                        selected_category,
+                        Message::NewSessionCategoryPicked,
+                    )
+                    .placeholder("Category")
+                    .width(Length::Fixed(160.0)),
+                    text_input("Session name (optional)", &self.new_session.session_name)
+                        .on_input(Message::NewSessionNameChanged)
+                        .padding(8)
+                        .width(Length::Fixed(220.0)),
+                    text_input("Date (YYYY-MM-DD)", &date_text)
+                        .on_input(Message::NewSessionDateChanged)
+                        .padding(8)
+                        .width(Length::Fixed(150.0)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Start time (HH:MM)", &self.new_session.start_time)
+                        .on_input(Message::NewSessionStartTimeChanged)
+                        .padding(8)
+                        .width(Length::Fixed(150.0)),
+                    text_input("Duration (MM:SS or H:MM:SS)", &self.new_session.duration)
+                        .on_input(Message::NewSessionDurationChanged)
+                        .padding(8)
+                        .width(Length::Fixed(220.0)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("Tags").size(15),
+                    self.tag_chip_row(
+                        &self.new_session.tag_ids,
+                        Message::ToggleNewSessionTag,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                container(notes_editor)
+                    .width(Length::Fixed(420.0)),
+                row![
+                    self.normal_button("Add session", Message::AddSession),
+                    self.normal_button("Cancel", Message::CancelAddSession),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center);
+
+            self.page_container(panel)
+        } else {
+            Space::new().into()
+        };
+
+        let timer_label = text(Self::format_hms(self.timer.elapsed_seconds())).size(52);
+        let timer_button_label = match self.timer.status {
+            TimerStatus::Running => "Pause",
+            TimerStatus::Paused => "Resume",
+            TimerStatus::Stopped => "Start",
         };
 
         let fancy_font = iced::Font {
@@ -1175,19 +1603,18 @@ impl SkillTrackApp {
                 .height(Length::Fixed(40.0))
                 .into()
             } else {
-                container(Space::new(Length::Shrink, Length::Shrink))
+                container(Space::new())
                     .height(Length::Fixed(40.0))
                     .into()
             }
         } else {
-            container(Space::new(Length::Shrink, Length::Shrink))
+            container(Space::new())
                 .height(Length::Fixed(40.0))
                 .into()
         };
 
-        let controls = row![
-            self.normal_button(start_label, Message::StartPressed),
-            self.normal_button("Pause", Message::PausePressed),
+  let controls = row![
+            self.normal_button(timer_button_label, Message::ToggleTimerPressed),
             self.normal_button("Stop", Message::StopPressed),
         ]
         .spacing(8)
@@ -1203,6 +1630,11 @@ impl SkillTrackApp {
             text("Timer").size(34),
             category_row,
             add_category_row,
+            tags_row,
+            self.normal_button("+ new tag", Message::ToggleNewTagInput),
+            tag_tools,
+            self.normal_button("Add finished session", Message::ToggleNewSessionInput),
+            manual_session_panel,
             text_input("Session name (optional)", &self.timer.session_name)
                 .on_input(Message::SessionNameChanged)
                 .padding(8)
@@ -1250,7 +1682,12 @@ impl SkillTrackApp {
             None => "—".to_string(),
         };
 
-        let mut rhizome_name_text = text(format!("The Rhizome (Lv {})", overall_level)).size(22);
+        // The hover animation only scales the label between two fixed sizes.
+        // A fixed-height container reserves the space, so hovering never
+        // pushes the rest of the layout around.
+        let name_size = 22.0 + 8.0 * self.rhizome_name_anim;
+        let mut rhizome_name_text =
+            text(format!("The Rhizome (Lv {})", overall_level)).size(name_size);
         let mut rhizome_time_text = text(Self::format_hms(overall_seconds)).size(17);
         let mut rhizome_next_text = text(overall_next_label).size(15);
         if let Some(colors) = self.active_colors() {
@@ -1258,20 +1695,29 @@ impl SkillTrackApp {
             rhizome_time_text = rhizome_time_text.color(colors.primary);
             rhizome_next_text = rhizome_next_text.color(colors.secondary);
         }
+        let rhizome_name_area = mouse_area(
+            container(rhizome_name_text)
+                .center_x(Length::Fixed(350.0))
+                .center_y(Length::Fixed(32.0)),
+        )
+        .on_press(Message::ChangePage(Page::RhizomeGraph))
+        .on_enter(Message::RhizomeEntered)
+        .on_exit(Message::RhizomeExited)
+        .interaction(mouse::Interaction::Pointer);
 
-        let rhizome_header = row![rhizome_name_text, rhizome_time_text, rhizome_next_text]
+        let rhizome_header = row![rhizome_name_area, rhizome_time_text, rhizome_next_text]
             .spacing(12)
             .align_y(Alignment::Center);
 
         let rhizome_item = column![
             rhizome_header,
-            progress_bar(0.0..=1.0, overall_fraction).width(Length::Fill),
+            progress_bar(0.0..=1.0, overall_fraction).length(Length::Fill),
         ]
         .spacing(8)
         .align_x(Alignment::Center);
 
         items = items.push(container(rhizome_item).width(Length::Fill).padding(10));
-        items = items.push(Space::with_height(Length::Fixed(28.0)));
+        items = items.push(Space::new().height(Length::Fixed(28.0)));
 
         let mut ranked_categories: Vec<(&Category, i64, i64, i64, i64)> = self
             .categories
@@ -1324,12 +1770,43 @@ impl SkillTrackApp {
                 );
             }
 
-            let row_item = column![
+            let mut row_item = column![
                 header_row,
-                progress_bar(0.0..=1.0, fraction).width(Length::Fill),
+                progress_bar(0.0..=1.0, fraction).length(Length::Fill),
             ]
             .spacing(8)
             .align_x(Alignment::Center);
+
+            // Tags that were used in this category, with the time per tag.
+            let tag_stats = self.tag_seconds_for_category(category.id);
+            if !tag_stats.is_empty() {
+                let expanded = self.expanded_tag_categories.contains(&category.id);
+                let mut tag_section = column![self.normal_button(
+                    if expanded { "▾ Tags" } else { "▸ Tags" },
+                    Message::ToggleCategoryTags(category.id),
+                )]
+                .spacing(6)
+                .align_x(Alignment::Center);
+
+                if expanded {
+                    let mut tag_column = column![].spacing(4).width(Length::Fill);
+                    for (tag_name, tag_seconds) in &tag_stats {
+                        tag_column = tag_column.push(
+                            row![
+                                text(format!("#{}", tag_name)),
+                                Space::new().width(Length::Fill),
+                                text(Self::format_hms(*tag_seconds)),
+                            ]
+                            .spacing(12)
+                            .align_y(Alignment::Center)
+                            .width(Length::Fill),
+                        );
+                    }
+                    tag_section = tag_section.push(container(tag_column).width(Length::Fixed(420.0)));
+                }
+
+                row_item = row_item.push(tag_section);
+            }
 
             items = items.push(container(row_item).width(Length::Fill).padding(10));
         }
@@ -1703,7 +2180,7 @@ impl SkillTrackApp {
             let bar_height = (fraction * CHART_HEIGHT).max(2.0);
             let spacer_height = (CHART_HEIGHT - bar_height).max(0.0);
 
-            let mut bar = container(Space::new(Length::Fill, Length::Fill))
+            let mut bar = container(Space::new().width(Length::Fill).height(Length::Fill))
                 .width(Length::Fill)
                 .height(Length::Fixed(bar_height));
             if let Some(colors) = self.active_colors() {
@@ -1719,7 +2196,7 @@ impl SkillTrackApp {
             }
 
             let bar_col = column![
-                Space::with_height(Length::Fixed(spacer_height)),
+                Space::new().height(Length::Fixed(spacer_height)),
                 bar,
                 text(label).size(10),
             ]
@@ -1744,11 +2221,11 @@ impl SkillTrackApp {
 
         let axis = column![
             max_tick,
-            Space::with_height(Length::Fill),
+            Space::new().height(Length::Fill),
             mid_tick,
-            Space::with_height(Length::Fill),
+            Space::new().height(Length::Fill),
             zero_tick,
-            Space::with_height(Length::Fixed(24.0)),
+            Space::new().height(Length::Fixed(24.0)),
         ]
         .height(Length::Fixed(CHART_HEIGHT + 24.0))
         .width(Length::Fixed(AXIS_WIDTH))
@@ -1772,7 +2249,7 @@ impl SkillTrackApp {
 
         let header = row![
             text("Most active").size(18),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             toggle_row,
         ]
         .align_y(Alignment::Center)
@@ -1802,6 +2279,96 @@ impl SkillTrackApp {
         }
 
         panel.into()
+    }
+
+    fn build_rhizome_scene(&self) -> RhizomeScene {
+        let nodes: Vec<RhizomeNode> = self
+            .categories
+            .iter()
+            .map(|category| {
+                let seconds = self.current_seconds_for_category(category.id);
+                let xp = crate::xp::seconds_to_xp(seconds);
+                let (level, _, _) = crate::xp::level_for_xp(xp);
+                let tags = self
+                    .tag_seconds_for_category(category.id)
+                    .into_iter()
+                    .map(|(name, seconds)| RhizomeTag { name, seconds })
+                    .collect();
+                RhizomeNode {
+                    name: category.name.clone(),
+                    xp,
+                    level,
+                    seconds,
+                    seed: category.id.unsigned_abs(),
+                    tags,
+                }
+            })
+            .collect();
+
+        let total_seconds: i64 = nodes.iter().map(|node| node.seconds).sum();
+        let total_xp = crate::xp::seconds_to_xp(total_seconds);
+        let (overall_level, _, _) = crate::xp::level_for_xp(total_xp);
+        // The canvas needs fixed colors. In System mode the app uses the
+        // default (light) theme.
+        let colors = self
+            .active_colors()
+            .unwrap_or(if matches!(self.theme_preference, ThemePreference::Dark) {
+                DARK_COLORS
+            } else {
+                LIGHT_COLORS
+            });
+
+        RhizomeScene {
+            nodes,
+
+            overall_level,
+            colors,
+        }
+    }
+
+    fn view_rhizome_graph_page(&self) -> Element<'_, Message> {
+        let colors = self.active_colors();
+
+        let mut back_button = button("← Back").on_press(Message::ChangePage(Page::Overview));
+        if let Some(colors) = colors {
+            back_button = back_button.style(move |_, _| iced::widget::button::Style {
+                background: Some(iced::Background::Color(colors.surface_variant)),
+                text_color: colors.on_surface,
+                snap: false,
+                border: iced::Border {
+                    color: colors.outline,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: iced::Shadow::default(),
+            });
+        }
+
+        let mut title = text("The Rhizome").size(30);
+        if let Some(colors) = colors {
+            title = title.color(colors.primary);
+        }
+
+        let graph = canvas::Canvas::new(RhizomeGraph {
+            scene: self.build_rhizome_scene(),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        // This page has no card container: the graph floats on the plain
+        // page background, so only the nodes and edges are visible.
+        column![
+            row![back_button, title].spacing(12).align_y(Alignment::Center),
+            text("Every category is a node. The size of a node and its edge shows its XP.")
+                .size(14)
+                .center(),
+            graph,
+        ]
+        .spacing(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
     }
 
     fn view_history_page(&self) -> Element<'_, Message> {
@@ -1993,6 +2560,7 @@ impl SkillTrackApp {
                 let mut style = iced::widget::button::Style {
                     background: Some(iced::Background::Color(base_bg)),
                     text_color,
+                    snap: false,
                     border: iced::Border {
                         color: colors.outline,
                         width: 1.0,
@@ -2058,7 +2626,7 @@ impl SkillTrackApp {
     }
 }
 
-pub fn run(repo: SqliteRepository) -> iced::Result {
+pub fn run(repo: Arc<SqliteRepository>) -> iced::Result {
     SkillTrackApp::run(repo)
 }
 
