@@ -1,7 +1,7 @@
 use rusqlite::{Connection, Result};
 use std::collections::{HashMap, HashSet};
 
-use crate::models::{Category, ExportPackage};
+use crate::models::{Category, ExportPackage, Tag};
 
 pub trait Repository {
     fn all_categories(&self) -> Result<Vec<Category>>;
@@ -34,6 +34,13 @@ pub trait Repository {
     // Theme persistence
     fn get_theme(&self) -> Result<Option<String>>;
     fn set_theme(&self, theme: &str) -> Result<()>;
+
+    // Tags
+    fn all_tags(&self) -> Result<Vec<Tag>>;
+    fn create_tag(&self, name: &str) -> Result<i64>;
+    fn delete_tag(&self, tag_id: i64) -> Result<()>;
+    fn all_session_tags(&self) -> Result<Vec<(i64, i64)>>;
+    fn set_session_tags(&self, session_id: i64, tag_ids: &[i64]) -> Result<()>;
 }
 
 pub struct SqliteRepository {
@@ -109,17 +116,26 @@ impl Repository for SqliteRepository {
             .map(|c| (c.name.clone(), c.id))
             .collect::<HashMap<_, _>>();
 
+        let mut seen_import_names = HashSet::new();
         let categories = data.categories;
         let mut old_to_new_id = HashMap::new();
         for category in categories.iter() {
-            let new_id = if let Some(&existing_id) = name_to_id.get(&category.name) {
-                existing_id
-            } else {
-                let created_id = self.create_category(&category.name, category.icon.as_deref())?;
-                name_to_id.insert(category.name.clone(), created_id);
-                created_id
-            };
-            old_to_new_id.insert(category.id, new_id);
+            if let Some(&existing_id) = name_to_id.get(&category.name) {
+                // An existing category already owns this name. Reuse it, but
+                // remember this old id so its sessions are not mapped again.
+                old_to_new_id.insert(category.id, existing_id);
+                continue;
+            }
+            // Categories inside one import file can also share a name.
+            if seen_import_names.contains(&category.name) {
+                old_to_new_id.insert(category.id, 0);
+                continue;
+            }
+            seen_import_names.insert(category.name.clone());
+
+            let created_id = self.create_category(&category.name, category.icon.as_deref())?;
+            name_to_id.insert(category.name.clone(), created_id);
+            old_to_new_id.insert(category.id, created_id);
         }
 
         let mut existing_sessions = self
@@ -137,11 +153,17 @@ impl Repository for SqliteRepository {
             })
             .collect::<HashSet<_>>();
 
+        // Import ignores the ids from the source system: they can clash with
+        // ids in the local database and corrupt the mapping of categories.
+        // A session that maps to category 0 has no usable category and is
+        // skipped.
         for session in data.sessions.into_iter() {
-            let category_id = old_to_new_id
-                .get(&session.category_id)
-                .copied()
-                .unwrap_or(session.category_id);
+            let Some(category_id) = old_to_new_id.get(&session.category_id).copied() else {
+                continue;
+            };
+            if category_id == 0 {
+                continue;
+            }
 
             let session_key = (
                 category_id,
@@ -186,6 +208,26 @@ impl Repository for SqliteRepository {
 
     fn update_session_notes(&self, session_id: i64, notes: &str) -> Result<()> {
         crate::db::sessions::update_notes(&self.conn, session_id, notes)
+    }
+
+    fn all_tags(&self) -> Result<Vec<Tag>> {
+        crate::db::tags::all(&self.conn)
+    }
+
+    fn create_tag(&self, name: &str) -> Result<i64> {
+        crate::db::tags::create(&self.conn, name)
+    }
+
+    fn delete_tag(&self, tag_id: i64) -> Result<()> {
+        crate::db::tags::delete(&self.conn, tag_id)
+    }
+
+    fn all_session_tags(&self) -> Result<Vec<(i64, i64)>> {
+        crate::db::tags::all_session_tags(&self.conn)
+    }
+
+    fn set_session_tags(&self, session_id: i64, tag_ids: &[i64]) -> Result<()> {
+        crate::db::tags::set_session_tags(&self.conn, session_id, tag_ids)
     }
 
     fn get_theme(&self) -> Result<Option<String>> {
