@@ -5,6 +5,7 @@ pub mod sessions;
 pub mod sessions_delete;
 pub mod settings;
 pub mod stats;
+pub mod tags;
 
 use rusqlite::Connection;
 use std::path::Path;
