@@ -17,6 +17,7 @@
 
 
         buildInputs = with pkgs; [
+          sqlite
           freetype
           fontconfig
           libxkbcommon
