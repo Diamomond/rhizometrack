@@ -2,9 +2,11 @@ mod app;
 mod db;
 mod models;
 mod repository;
+mod rhizome_graph;
 mod xp;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn main() {
     let db_path = get_database_path();
@@ -15,7 +17,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let repo = crate::repository::SqliteRepository::new(conn);
+    let repo = Arc::new(crate::repository::SqliteRepository::new(conn));
     if let Err(e) = crate::app::run(repo) {
         eprintln!("Application error: {}", e);
         std::process::exit(1);
@@ -46,3 +48,6 @@ fn get_database_path() -> PathBuf {
 
     app_dir.join("rhizometrack.db")
 }
+
+#[cfg(test)]
+mod import_test;
