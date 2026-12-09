@@ -4,7 +4,7 @@ rhizometrack is an offline Rust app to track learning time per self-created cate
 
 | | |
 |:---:|:---:|
-| <img src="https://github.com/Diamomond/rhizometrack/blob/main/src/screenshots/timer.png" alt="timer page" width="100%"> | <img src="https://github.com/Diamomond/rhizometrack/blob/main/src/screenshots/stats.png" alt="stats page" width="100%"> |
+| <img src="https://github.com/Diamomond/rhizometrack/blob/main/src/screenshots/timer.png" alt="timer page" width="100%"> | <img src="https://github.com/Diamomond/rhizometrack/blob/main/src/screenshots/stats.png" alt="stats page" width="100%"> | <img src="https://github.com/Diamomond/rhizometrack/blob/main/src/screenshots/rhizome.png" alt="rhizome page" width="100%"> |
 | <img src="https://github.com/Diamomond/rhizometrack/blob/main/src/screenshots/notes.png" alt="notes page" width="100%"> | <img src="https://github.com/Diamomond/rhizometrack/blob/main/src/screenshots/calendar.png" alt="calendar page" width="100%"> |
 | <img src="https://github.com/Diamomond/rhizometrack/blob/main/src/screenshots/settings.png" alt="settings page" width="100%"> |
 
